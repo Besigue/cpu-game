@@ -78,6 +78,9 @@ SUITS = ["hearts", "diamonds", "clubs", "spades"]
 
 MAX_SEATS = 4
 DEFAULT_WINNING_SCORE = 400
+CPU_LEVEL_PRACTICE = 1
+CPU_LEVEL_EASY = 2
+CPU_LEVEL_PLAYER = 3
 
 # Stable room-table theme keys. These are data identifiers, not Wix element IDs.
 # New themes may be appended without changing existing keys.
@@ -1320,6 +1323,7 @@ async def broadcast_state_without_hands(room_id: str):
         "scores": room.get("scores", {}),
         "winning_score": room_winning_score(room),
         "room_table_theme_key": normalize_room_table_theme_key(room.get("room_table_theme_key")),
+        "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY),
         "room_label": room.get("label"),
         "current_turn": room.get("current_turn"),
         "lead": room.get("lead"),
@@ -1377,6 +1381,7 @@ async def send_state_update_to_player(room_id: str, player_name: str):
         "scores": room.get("scores", {}),
         "winning_score": room_winning_score(room),
         "room_table_theme_key": normalize_room_table_theme_key(room.get("room_table_theme_key")),
+        "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY),
         "room_label": room.get("label"),
         "current_turn": room.get("current_turn"),
         "lead": room.get("lead"),
@@ -1529,6 +1534,16 @@ async def api_open_room(req: Request):
         b.get("room_table_theme_key", room.get("room_table_theme_key", "default"))
     )
 
+    # Room-wide CPU difficulty selected by the VIP host before opening.
+    try:
+        requested_cpu_level = int(b.get("cpu_level", room.get("cpu_level", CPU_LEVEL_EASY)) or CPU_LEVEL_EASY)
+    except (TypeError, ValueError):
+        requested_cpu_level = CPU_LEVEL_EASY
+    if requested_cpu_level not in (CPU_LEVEL_EASY, CPU_LEVEL_PLAYER):
+        requested_cpu_level = CPU_LEVEL_EASY
+    room["cpu_difficulty"] = requested_cpu_level
+    room["cpu_level"] = requested_cpu_level
+
     room["is_open"] = True
     await broadcast_lobby_rooms()
 
@@ -1548,15 +1563,23 @@ async def api_list_rooms():
         if r.get("phase") == "waiting" and r.get("is_open", False):
             seated = len(r.get("players", []))
             win_score = room_winning_score(r)
+            cpu_level_value = r.get("cpu_level", CPU_LEVEL_EASY)
+            try:
+                cpu_level_number = int(cpu_level_value or CPU_LEVEL_EASY)
+            except (TypeError, ValueError):
+                cpu_level_number = CPU_LEVEL_EASY
+            cpu_level_label = "Player" if cpu_level_number == CPU_LEVEL_PLAYER else "Easy"
             display_label = (
                 f"{r.get('host', 'Host')}'s Room, "
                 f"{win_score} Points, "
+                f"CPU: {cpu_level_label}, "
                 f"{seated}/4 Seated"
             )
             rooms.append({
                 "room_id": r["room_id"],
                 "label": display_label,
-                "players": seated
+                "players": seated,
+                "cpu_level": cpu_level_number
             })
     return {"rooms": rooms}
 
@@ -2254,7 +2277,7 @@ def _choose_cpu_play_uid(room: dict, cpu_name: str):
 
 def _cpu_room_level(room: dict) -> int:
     try:
-        return int(room.get("cpu_difficulty", room.get("cpu_level", 2)) or 2)
+        return int(room.get("cpu_difficulty", room.get("cpu_level", CPU_LEVEL_EASY)) or CPU_LEVEL_EASY)
     except Exception:
         return 1
 
@@ -2645,7 +2668,12 @@ async def _cpu_try_score_now(room_id: str, player_name: str) -> bool:
     room = ROOMS.get(room_id)
     if not room:
         return False
-    if room.get("phase") != "phase2":
+    phase = (room.get("phase") or "").strip()
+    cpu_level = _cpu_room_level(room)
+    if phase not in ("phase1", "phase2"):
+        return False
+    # Easy remains Phase-2-only. Player adds the Phase-1 marriage opportunity.
+    if phase == "phase1" and cpu_level != CPU_LEVEL_PLAYER:
         return False
     if room.get("current_turn") != player_name:
         return False
@@ -2658,12 +2686,14 @@ async def _cpu_try_score_now(room_id: str, player_name: str) -> bool:
     if _is_cpu(room, player_name) and not bool(room.get("cpu_scores_enabled", True)):
         log.info(f"[CPU SCORE SKIP] room={room_id} player={player_name} reason=cpu_scores_disabled")
         return False
-    if _cpu_room_level(room) < 2:
+    if cpu_level < CPU_LEVEL_EASY:
         return False
 
     try:
         candidates = _cpu_available_meld_candidates(room, player_name)
-        log.info(f"[CPU SCORE CHECK] player={player_name} phase={room.get('phase')} candidates={len(candidates)}")
+        if phase == "phase1":
+            candidates = [c for c in candidates if c.get("type") == "marriage"]
+        log.info(f"[CPU SCORE CHECK] player={player_name} phase={phase} candidates={len(candidates)}")
         if not candidates:
             log.info(f"[CPU SCORE END] room={room_id} player={player_name} result=no_candidates dt={time.monotonic() - _cpu_score_t0:.3f}s")
             return False
@@ -2845,7 +2875,15 @@ async def cpu_maybe_act(room_id: str):
                     log.info(f"[CPU STEP END] room={room_id} step={steps+1} player={cur} action=pickup_melds dt={time.monotonic() - _step_t0:.3f}s")
 
                 elif r2.get("post_trick_draws"):
-                    if _cpu_room_level(r2) >= 2 and not r2.get("meld_scored_this_trick"):
+                    cpu_level_now = _cpu_room_level(r2)
+                    cpu_can_score_now = (
+                        cpu_level_now >= CPU_LEVEL_EASY
+                        and (
+                            phase == "phase2"
+                            or (phase == "phase1" and cpu_level_now == CPU_LEVEL_PLAYER)
+                        )
+                    )
+                    if cpu_can_score_now and not r2.get("meld_scored_this_trick"):
                         try:
                             log.info(f"[CPU ACTION] room={room_id} player={cur} action=try_score")
                             scored = await _cpu_try_score_now(room_id, cur)
@@ -3048,7 +3086,12 @@ async def api_start_cpu_game(req: Request):
     if room.get('phase') != 'waiting':
         return JSONResponse({'error': 'bad_phase'}, 400)
 
-    cpu_level = int(b.get('cpu_level', 2) or 2)
+    try:
+        cpu_level = int(b.get('cpu_level', CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+    except (TypeError, ValueError):
+        cpu_level = CPU_LEVEL_EASY
+    if cpu_level not in (CPU_LEVEL_EASY, CPU_LEVEL_PLAYER):
+        cpu_level = CPU_LEVEL_EASY
     room['winning_score'] = int(b.get('winning_score', room.get('winning_score', DEFAULT_WINNING_SCORE)) or DEFAULT_WINNING_SCORE)
 
     log.info(
@@ -3127,11 +3170,16 @@ async def api_start_game(req: Request):
     room["phase3_melds_picked"] = False
     room["ready_to_start"] = True
 
-    # All-human rooms may later need CPU takeover for disconnected/left human seats.
-    # Treat takeover seats like Easy CPU players for meld scoring, while no actual
-    # CPU seats exist until a human disconnects or intentionally leaves.
-    room["cpu_difficulty"] = 2
-    room["cpu_level"] = 2
+    # Preserve the host-selected room difficulty for any CPU seats and for
+    # future CPU takeover of disconnected/left human seats.
+    try:
+        room_cpu_level = int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+    except (TypeError, ValueError):
+        room_cpu_level = CPU_LEVEL_EASY
+    if room_cpu_level not in (CPU_LEVEL_EASY, CPU_LEVEL_PLAYER):
+        room_cpu_level = CPU_LEVEL_EASY
+    room["cpu_difficulty"] = room_cpu_level
+    room["cpu_level"] = room_cpu_level
     room["cpu_scores_enabled"] = True
 
     room["won_tricks"] = {}
