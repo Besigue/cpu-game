@@ -1,5 +1,5 @@
 # ============================
-# main.py — Besigue Server (v82.4.10g-AUTO-IDENTITY-ROOM-RESTORE)
+# main.py — Besigue Server (v82.4.10d-MARRIAGE-UID-OPTIONS-FIX)
 #
 # Based on your pasted v76.8 (NO rewrites / no new files).
 #
@@ -30,7 +30,7 @@ from itertools import combinations
 
 log = logging.getLogger("besigue")
 logging.basicConfig(level=logging.INFO)
-log.info("BOOT main.py v82.4.10g AUTO_IDENTITY_ROOM_RESTORE loaded")
+log.info("BOOT main.py v82.4.10d MARRIAGE_UID_OPTIONS_FIX loaded")
 
 app = FastAPI()
 
@@ -230,35 +230,6 @@ def _find_player_by_identity(room: dict, identity: str) -> str:
     return ""
 
 
-def _find_active_room_for_identity(identity: str, exclude_room_id: str = ""):
-    """Find the most recently created non-finished room already owned by this identity.
-
-    A Wix member may control only one active seat/room at a time. Reversed insertion
-    order makes recovery deterministic if older server versions already created
-    duplicate rooms for the same identity.
-    """
-    identity = _normalize_identity(identity)
-    if not identity:
-        return None
-    try:
-        for rid, room in reversed(list(ROOMS.items())):
-            if rid == exclude_room_id:
-                continue
-            if room.get("phase") in (None, "", "game_over"):
-                continue
-            if _is_identity_blocked_from_room(room, identity):
-                continue
-            player_name = _find_player_by_identity(room, identity)
-            if not player_name or not _player_exists_in_room(room, player_name):
-                continue
-            if player_name in (room.get("left_players", []) or []):
-                continue
-            return rid, room, player_name
-    except Exception:
-        log.exception("[IDENTITY ROOM LOOKUP] failed")
-    return None
-
-
 def _unique_name_in_room(room: dict, desired: str) -> str:
     desired = desired.strip()
     existing = set(p.get("name") for p in room.get("players", []) if p.get("name"))
@@ -271,16 +242,6 @@ def _unique_name_in_room(room: dict, desired: str) -> str:
             return candidate
 
     return f"{desired}{uuid.uuid4().hex[:4]}"
-
-
-def _rotate_reconnect_token(room: dict, player_name: str) -> str:
-    """Issue a fresh seat-control token; any previous browser token is invalid."""
-    if not room or not player_name:
-        return ""
-    room.setdefault("reconnect_tokens", {})
-    tok = uuid.uuid4().hex + uuid.uuid4().hex
-    room["reconnect_tokens"][player_name] = tok
-    return tok
 
 
 def _ensure_reconnect_token(room: dict, player_name: str) -> str:
@@ -399,11 +360,7 @@ async def _register_single_socket(room_id: str, player_name: str, ws: WebSocket)
         except:
             pass
         try:
-            await old.send_json({"type": "session_taken_over", "message": "This seat was opened in another browser. This window is now read-only."})
-        except:
-            pass
-        try:
-            await old.close(code=4001, reason="seat_taken_over")
+            await old.close()
         except:
             pass
 
@@ -1489,20 +1446,6 @@ async def api_create_room(req: Request):
     pn = _normalize_name(b.get("player_name"))
     player_identity = _normalize_identity(b.get("player_identity") or b.get("identity") or "")
 
-    # Do not create a second room for a Wix member who already owns an active
-    # seat. The frontend will use the returned room_id to reclaim that seat.
-    existing = _find_active_room_for_identity(player_identity)
-    if existing:
-        existing_rid, existing_room, existing_player = existing
-        return JSONResponse({
-            "ok": False,
-            "error": "identity_already_in_room",
-            "room_id": existing_rid,
-            "player_name": existing_player,
-            "room_host": existing_room.get("host", ""),
-            "phase": existing_room.get("phase", "")
-        }, 409)
-
     rid = f"{pn}_Room"
     counter = 1
     while rid in ROOMS:
@@ -1565,11 +1508,7 @@ async def api_create_room(req: Request):
         "player_name": pn,
         "room_host": room["host"],
         "room_table_theme_key": normalize_room_table_theme_key(room.get("room_table_theme_key")),
-        "reconnect_token": _ensure_reconnect_token(room, pn),
-        "is_host": True,
-        "is_open": bool(room.get("is_open", False)),
-        "winning_score": room_winning_score(room),
-        "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+        "reconnect_token": _ensure_reconnect_token(room, pn)
     }
 
 
@@ -1719,20 +1658,6 @@ async def api_join_room(req: Request):
     player_identity = _normalize_identity(b.get("player_identity") or b.get("identity") or "")
 
     if rid == PRACTICE_ROOM_PUBLIC_ID:
-        # Practice Room is also one active room per member. A second browser
-        # must reclaim the existing practice seat rather than create another game.
-        existing = _find_active_room_for_identity(player_identity)
-        if existing:
-            existing_rid, existing_room, existing_player = existing
-            return JSONResponse({
-                "ok": False,
-                "error": "identity_already_in_room",
-                "room_id": existing_rid,
-                "player_name": existing_player,
-                "room_host": existing_room.get("host", ""),
-                "phase": existing_room.get("phase", "")
-            }, 409)
-
         pn = pn_req
         room = _create_started_practice_room_for_player(pn, player_identity)
 
@@ -1750,32 +1675,13 @@ async def api_join_room(req: Request):
             "room_label": room["label"],
             "room_host": room["host"],
             "room_table_theme_key": normalize_room_table_theme_key(room.get("room_table_theme_key")),
-            "reconnect_token": _ensure_reconnect_token(room, pn),
-            "is_host": room.get("host") == pn,
-            "is_open": bool(room.get("is_open", False)),
-            "phase": room.get("phase", "waiting"),
-            "winning_score": room_winning_score(room),
-            "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+            "reconnect_token": _ensure_reconnect_token(room, pn)
         }
 
     if rid not in ROOMS:
         return JSONResponse({"error": "room_not_found"}, 400)
 
     room = ROOMS[rid]
-
-    # A member seated in a different active room cannot join this room as an
-    # additional seat. Joining their own room remains a supported takeover.
-    existing_elsewhere = _find_active_room_for_identity(player_identity, exclude_room_id=rid)
-    if existing_elsewhere:
-        existing_rid, existing_room, existing_player = existing_elsewhere
-        return JSONResponse({
-            "ok": False,
-            "error": "identity_already_in_room",
-            "room_id": existing_rid,
-            "player_name": existing_player,
-            "room_host": existing_room.get("host", ""),
-            "phase": existing_room.get("phase", "")
-        }, 409)
 
     room.setdefault("players", [])
     room.setdefault("scores", {})
@@ -1801,10 +1707,6 @@ async def api_join_room(req: Request):
         room["ready_to_start"] = (len(room.get("players", []) or []) >= MAX_SEATS)
         await broadcast_state_without_hands(rid)
         await broadcast_lobby_rooms()
-        # A same-member join from a new browser takes over the existing seat.
-        # Rotating the token invalidates the previous browser immediately.
-        new_token = _rotate_reconnect_token(room, existing_identity_player)
-        room_is_host = (room.get("host") == existing_identity_player)
         return {
             "joined": True,
             "already_in_room": True,
@@ -1813,13 +1715,7 @@ async def api_join_room(req: Request):
             "player_name": existing_identity_player,
             "room_label": room.get("label", rid),
             "room_host": room.get("host", ""),
-            "room_table_theme_key": normalize_room_table_theme_key(room.get("room_table_theme_key")),
-            "reconnect_token": new_token,
-            "is_host": room_is_host,
-            "is_open": bool(room.get("is_open", False)),
-            "phase": room.get("phase", ""),
-            "winning_score": room_winning_score(room),
-            "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+            "reconnect_token": _ensure_reconnect_token(room, existing_identity_player)
         }
 
     existing_names = [p.get("name") for p in room["players"] if p.get("name")]
@@ -1916,9 +1812,6 @@ async def api_reconnect_room(req: Request):
     if matched_player in (room.get("left_players", []) or []):
         return JSONResponse({"ok": False, "error": "left_game_no_rejoin"}, 403)
 
-    # Successful reconnect is a takeover: rotate the seat token so the previous
-    # browser can no longer authenticate a new websocket.
-    token = _rotate_reconnect_token(room, matched_player)
     room["ready_to_start"] = (len(room.get("players", []) or []) >= MAX_SEATS)
 
     return {
@@ -1930,10 +1823,7 @@ async def api_reconnect_room(req: Request):
         "phase": room.get("phase", ""),
         "winning_score": room_winning_score(room),
         "room_table_theme_key": normalize_room_table_theme_key(room.get("room_table_theme_key")),
-        "reconnect_token": token,
-        "is_host": room.get("host") == matched_player,
-        "is_open": bool(room.get("is_open", False)),
-        "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+        "reconnect_token": token
     }
 
 
@@ -1956,7 +1846,7 @@ async def api_reconnect_by_identity(req: Request):
     room_items = []
     if rid_hint and rid_hint in ROOMS:
         room_items.append((rid_hint, ROOMS[rid_hint]))
-    room_items.extend([(rid, room) for rid, room in reversed(list(ROOMS.items())) if rid != rid_hint])
+    room_items.extend([(rid, room) for rid, room in ROOMS.items() if rid != rid_hint])
 
     for rid, room in room_items:
         try:
@@ -1977,7 +1867,7 @@ async def api_reconnect_by_identity(req: Request):
         return JSONResponse({"ok": False, "error": "no_active_seat_for_identity"}, 404)
 
     rid, room, matched_player = candidates[0]
-    token = _rotate_reconnect_token(room, matched_player)
+    token = _ensure_reconnect_token(room, matched_player)
     room["ready_to_start"] = (len(room.get("players", []) or []) >= MAX_SEATS)
 
     return {
@@ -1990,13 +1880,7 @@ async def api_reconnect_by_identity(req: Request):
         "winning_score": room_winning_score(room),
         "room_table_theme_key": normalize_room_table_theme_key(room.get("room_table_theme_key")),
         "reconnect_token": token,
-        "identity_reconnect": True,
-        "is_host": room.get("host") == matched_player,
-        "is_open": bool(room.get("is_open", False)),
-        "player_count": len(room.get("players", []) or []),
-        "ready_to_start": bool(room.get("ready_to_start", False)),
-        "practice_room": bool(room.get("practice_room", False) or "_Practice_Room" in str(rid)),
-        "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+        "identity_reconnect": True
     }
 
 
@@ -4515,8 +4399,7 @@ async def process_action(ws: WebSocket, room_id: str, player_name: str, msg: dic
 async def websocket_endpoint(
     ws: WebSocket,
     player_name: str = Query(...),
-    room_id: str = Query(...),
-    reconnect_token: str = Query("")
+    room_id: str = Query(...)
 ):
     await ws.accept()
     log.info(f"[WS] Opening ws for {player_name} @ {room_id}")
@@ -4528,14 +4411,6 @@ async def websocket_endpoint(
 
     room = ROOMS[room_id]
     player_name = _normalize_name(player_name)
-
-    # The token is the seat-control credential. Old tabs with a rotated token
-    # cannot reconnect or submit gameplay actions.
-    current_token = (room.get("reconnect_tokens", {}) or {}).get(player_name, "")
-    if not reconnect_token or not current_token or reconnect_token != current_token:
-        await ws.send_json({"type": "error", "error": "session_replaced"})
-        await ws.close(code=4001, reason="session_replaced")
-        return
 
     room.setdefault("players", [])
     room.setdefault("room_table_theme_key", "default")
@@ -4587,22 +4462,13 @@ async def websocket_endpoint(
     try:
         while True:
             msg = await ws.receive_json()
-            live_room = ROOMS.get(room_id) or {}
-            live_token = (live_room.get("reconnect_tokens", {}) or {}).get(player_name, "")
-            if not live_token or reconnect_token != live_token:
-                try:
-                    await ws.send_json({"type": "session_taken_over", "message": "Control of this seat has moved to another browser."})
-                    await ws.close(code=4001, reason="session_replaced")
-                except Exception:
-                    pass
-                break
             await process_action(ws, room_id, player_name, msg)
             await cpu_maybe_act(room_id)
     except WebSocketDisconnect:
         _safe_remove_ws(room_id, player_name, ws)
         try:
             room = ROOMS.get(room_id)
-            if room and (room.get("reconnect_tokens", {}) or {}).get(player_name) == reconnect_token and room.get("phase") not in (None, "", "waiting", "game_over"):
+            if room and room.get("phase") not in (None, "", "waiting", "game_over"):
                 remaining = ROOM_SOCKETS.get(room_id, {}).get(player_name, []) or []
                 if not remaining and not _is_cpu(room, player_name):
                     _mark_human_disconnected(room_id, player_name)
@@ -4610,7 +4476,7 @@ async def websocket_endpoint(
                         _sync_round_control_player(room_id, room)
                     await broadcast_state_without_hands(room_id)
                     asyncio.create_task(_cpu_takeover_after_grace(room_id, player_name))
-            if room and (room.get("reconnect_tokens", {}) or {}).get(player_name) == reconnect_token and room.get("phase") == "waiting":
+            if room and room.get("phase") == "waiting":
                 remaining = ROOM_SOCKETS.get(room_id, {}).get(player_name, []) or []
                 if not remaining:
                     room["players"] = [p for p in room.get("players", []) if p.get("name") != player_name]
@@ -4639,7 +4505,7 @@ async def websocket_endpoint(
         _safe_remove_ws(room_id, player_name, ws)
         try:
             room = ROOMS.get(room_id)
-            if room and (room.get("reconnect_tokens", {}) or {}).get(player_name) == reconnect_token and room.get("phase") not in (None, "", "waiting", "game_over"):
+            if room and room.get("phase") not in (None, "", "waiting", "game_over"):
                 remaining = ROOM_SOCKETS.get(room_id, {}).get(player_name, []) or []
                 if not remaining and not _is_cpu(room, player_name):
                     _mark_human_disconnected(room_id, player_name)
@@ -4647,7 +4513,7 @@ async def websocket_endpoint(
                         _sync_round_control_player(room_id, room)
                     await broadcast_state_without_hands(room_id)
                     asyncio.create_task(_cpu_takeover_after_grace(room_id, player_name))
-            if room and (room.get("reconnect_tokens", {}) or {}).get(player_name) == reconnect_token and room.get("phase") == "waiting":
+            if room and room.get("phase") == "waiting":
                 remaining = ROOM_SOCKETS.get(room_id, {}).get(player_name, []) or []
                 if not remaining:
                     room["players"] = [p for p in room.get("players", []) if p.get("name") != player_name]
