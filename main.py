@@ -1,5 +1,5 @@
 # ============================
-# main.py — Besigue Server (v82.4.10g-AUTO-IDENTITY-ROOM-RESTORE)
+# main.py — Besigue Server (v82.4.10i-CPU-ROOM-DROPDOWN-LABELS)
 #
 # Based on your pasted v76.8 (NO rewrites / no new files).
 #
@@ -30,7 +30,7 @@ from itertools import combinations
 
 log = logging.getLogger("besigue")
 logging.basicConfig(level=logging.INFO)
-log.info("BOOT main.py v82.4.10g AUTO_IDENTITY_ROOM_RESTORE loaded")
+log.info("BOOT main.py v82.4.10h CPU_EASY_AVERAGE_ROOMS loaded")
 
 app = FastAPI()
 
@@ -120,7 +120,11 @@ ORDERED_TEST_DECK_ENABLED = False  # ordered test deck disabled after quinte ver
 
 NO_WINNER_TEXT = "No Winner Yet, Let's Keep Going!"
 PRACTICE_ROOM_PUBLIC_ID = "practice_room_1"
-PRACTICE_ROOM_PUBLIC_LABEL = "Practice Room, 400 Points, 1 Seat"
+PRACTICE_ROOM_PUBLIC_LABEL = "CPU Room: Practice, 400 Points, 1 Seat"
+CPU_EASY_ROOM_PUBLIC_ID = "cpu_room_easy"
+CPU_EASY_ROOM_PUBLIC_LABEL = "CPU Room: Easy, 400 Points, 1 Seat"
+CPU_AVERAGE_ROOM_PUBLIC_ID = "cpu_room_average"
+CPU_AVERAGE_ROOM_PUBLIC_LABEL = "CPU Room: Average, 400 Points, 1 Seat"
 
 # Actions that should be blocked once game_over
 GAMEPLAY_ACTIONS = (
@@ -1615,11 +1619,31 @@ async def api_open_room(req: Request):
 # ---------------------------------------------------
 @app.get("/api/list_rooms")
 async def api_list_rooms():
-    rooms = [{
-        "room_id": PRACTICE_ROOM_PUBLIC_ID,
-        "label": PRACTICE_ROOM_PUBLIC_LABEL,
-        "players": 1
-    }]
+    rooms = [
+        {
+            "room_id": PRACTICE_ROOM_PUBLIC_ID,
+            "label": PRACTICE_ROOM_PUBLIC_LABEL,
+            "players": 1,
+            "permanent_option": True,
+            "room_type": "practice"
+        },
+        {
+            "room_id": CPU_EASY_ROOM_PUBLIC_ID,
+            "label": CPU_EASY_ROOM_PUBLIC_LABEL,
+            "players": 1,
+            "permanent_option": True,
+            "room_type": "cpu_easy",
+            "cpu_level": CPU_LEVEL_EASY
+        },
+        {
+            "room_id": CPU_AVERAGE_ROOM_PUBLIC_ID,
+            "label": CPU_AVERAGE_ROOM_PUBLIC_LABEL,
+            "players": 1,
+            "permanent_option": True,
+            "room_type": "cpu_average",
+            "cpu_level": CPU_LEVEL_PLAYER
+        }
+    ]
     for r in ROOMS.values():
         if r.get("phase") == "waiting" and r.get("is_open", False):
             seated = len(r.get("players", []))
@@ -1708,6 +1732,76 @@ def _create_started_practice_room_for_player(pn: str, player_identity: str = "")
     return room
 
 
+def _create_started_cpu_room_for_player(
+    pn: str, player_identity: str = "", cpu_level: int = CPU_LEVEL_EASY, room_type: str = "cpu_easy"
+) -> dict:
+    """Create a private, immediately-started one-human/three-CPU room."""
+    player_identity = _normalize_identity(player_identity)
+    suffix = "Easy_CPU_Room" if cpu_level == CPU_LEVEL_EASY else "Average_CPU_Room"
+    rid = f"{pn}_{suffix}"
+    counter = 1
+    while rid in ROOMS:
+        rid = f"{pn}_{suffix}_{counter}"
+        counter += 1
+
+    difficulty_label = "Easy" if cpu_level == CPU_LEVEL_EASY else "Average"
+    room = {
+        "room_id": rid,
+        "label": f"{pn}'s CPU Room: {difficulty_label}",
+        "room_type": room_type,
+        "cpu_room": True,
+        "host": pn,
+        "players": ([{"name": pn, "identity": player_identity}] if player_identity else [{"name": pn}]) + [
+            {"name": "CPU 1", "is_cpu": True, "controller": "cpu"},
+            {"name": "CPU 2", "is_cpu": True, "controller": "cpu"},
+            {"name": "CPU 3", "is_cpu": True, "controller": "cpu"},
+        ],
+        "phase": "lead_selection",
+        "room_table_theme_key": "default",
+        "deck": [],
+        "melds": {pn: [], "CPU 1": [], "CPU 2": [], "CPU 3": []},
+        "scores": {pn: 0, "CPU 1": 0, "CPU 2": 0, "CPU 3": 0},
+        "winning_score": 400,
+        "ready_to_start": True,
+        "current_trick": [],
+        "last_completed_trick": [],
+        "pending_trick_clear": False,
+        "current_turn": None,
+        "marriage_pending": None,
+        "temp_melds": {},
+        "post_trick_draws": False,
+        "draw_order": [],
+        "draw_index": 0,
+        "last_trick_winner": None,
+        "last_trick_bonus_awarded": False,
+        "trump_suit": None,
+        "scored_melds": {pn: [], "CPU 1": [], "CPU 2": [], "CPU 3": []},
+        "meld_scored_this_trick": False,
+        "phase3_melds_picked": False,
+        "won_tricks": {pn: [], "CPU 1": [], "CPU 2": [], "CPU 3": []},
+        "_won_trick_sigs": set(),
+        "round_start_lead": None,
+        "awaiting_next_round": False,
+        "count_required": False,
+        "count_done": False,
+        "cpu_difficulty": cpu_level,
+        "cpu_level": cpu_level,
+        "cpu_scores_enabled": True,
+        "reconnect_tokens": {},
+        "seat_identities": {},
+        "player_statuses": {},
+        "round_control_player": "",
+        "left_players": [],
+        "left_identities": [],
+    }
+    _set_seat_identity(room, pn, player_identity)
+    _ensure_reconnect_token(room, pn)
+    ROOMS[rid] = room
+    WS_CLIENTS.setdefault(rid, [])
+    ROOM_SOCKETS.setdefault(rid, {})
+    return room
+
+
 # ---------------------------------------------------
 # JOIN ROOM
 # ---------------------------------------------------
@@ -1718,9 +1812,9 @@ async def api_join_room(req: Request):
     pn_req = _normalize_name(b.get("player_name"))
     player_identity = _normalize_identity(b.get("player_identity") or b.get("identity") or "")
 
-    if rid == PRACTICE_ROOM_PUBLIC_ID:
-        # Practice Room is also one active room per member. A second browser
-        # must reclaim the existing practice seat rather than create another game.
+    if rid in (PRACTICE_ROOM_PUBLIC_ID, CPU_EASY_ROOM_PUBLIC_ID, CPU_AVERAGE_ROOM_PUBLIC_ID):
+        # Each permanent dropdown choice creates a private game for this player.
+        # Preserve the one-active-room-per-identity guard for all three choices.
         existing = _find_active_room_for_identity(player_identity)
         if existing:
             existing_rid, existing_room, existing_player = existing
@@ -1734,17 +1828,30 @@ async def api_join_room(req: Request):
             }, 409)
 
         pn = pn_req
-        room = _create_started_practice_room_for_player(pn, player_identity)
+        if rid == PRACTICE_ROOM_PUBLIC_ID:
+            room = _create_started_practice_room_for_player(pn, player_identity)
+            cpu_level = CPU_LEVEL_EASY
+            cpu_scores_enabled = False
+            room_type = "practice"
+        else:
+            cpu_level = CPU_LEVEL_EASY if rid == CPU_EASY_ROOM_PUBLIC_ID else CPU_LEVEL_PLAYER
+            room_type = "cpu_easy" if cpu_level == CPU_LEVEL_EASY else "cpu_average"
+            room = _create_started_cpu_room_for_player(pn, player_identity, cpu_level, room_type)
+            cpu_scores_enabled = True
 
         try:
-            await _start_cpu_style_game(room["room_id"], pn, cpu_level=2, cpu_scores_enabled=False)
+            await _start_cpu_style_game(
+                room["room_id"], pn, cpu_level=cpu_level, cpu_scores_enabled=cpu_scores_enabled
+            )
         except Exception as e:
-            log.exception(f"[PRACTICE START ERROR] room={room.get('room_id')} host={pn} err={e}")
-            return JSONResponse({"error": "practice_start_failed"}, 500)
+            log.exception(f"[SOLO CPU ROOM START ERROR] room={room.get('room_id')} host={pn} type={room_type} err={e}")
+            return JSONResponse({"error": "cpu_room_start_failed"}, 500)
 
         return {
             "joined": True,
-            "practice_room": True,
+            "practice_room": room_type == "practice",
+            "cpu_room": room_type in ("cpu_easy", "cpu_average"),
+            "room_type": room_type,
             "room_id": room["room_id"],
             "player_name": pn,
             "room_label": room["label"],
@@ -1754,8 +1861,8 @@ async def api_join_room(req: Request):
             "is_host": room.get("host") == pn,
             "is_open": bool(room.get("is_open", False)),
             "phase": room.get("phase", "waiting"),
-            "winning_score": room_winning_score(room),
-            "cpu_level": int(room.get("cpu_level", CPU_LEVEL_EASY) or CPU_LEVEL_EASY)
+            "winning_score": 400,
+            "cpu_level": int(room.get("cpu_level", cpu_level) or cpu_level)
         }
 
     if rid not in ROOMS:
